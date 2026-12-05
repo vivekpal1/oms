@@ -7,6 +7,7 @@ import type { ContenderModel } from './contenders.ts';
 import type { CodexCredential } from './subscription.ts';
 import { parseContender } from './matrix.ts';
 import { runHarnessCommand } from '@oms/cli';
+import { registerTinker, tinkerModel, type TinkerSampler } from './tinker.ts';
 
 export interface OmsContenderRun {
   /** Cell id, for example `oms3-web:gpt-sol`. */
@@ -19,6 +20,7 @@ export interface OmsContenderRun {
   subscriptionCredential?: CodexCredential;
   /** Claude Code cell: private home holding the staged, refresh-token-free `.claude/.credentials.json`. */
   claudeHome?: string;
+  tinker?: TinkerSampler;
   jsonOut: string;
   /** Headless `oms run` arguments other than provider, model and JSON output. */
   args: string[];
@@ -105,7 +107,9 @@ export function omsCellArgs(o: OmsCellArgsInput, env: NodeJS.ProcessEnv = proces
     '--surfpool-binary',
     o.surfpoolWrapper,
     ...omsWebArgs(o.cell, env),
-    ...(env.OMS_KNOWLEDGE_TOKEN ? ['--knowledge', '--knowledge-inject'] : []),
+    ...(env.OMS_KNOWLEDGE_TOKEN && o.model.provider !== tinkerModel.provider
+      ? ['--knowledge', '--knowledge-inject']
+      : []),
   ];
 }
 
@@ -116,9 +120,10 @@ export async function runOmsContender(o: OmsContenderRun): Promise<number> {
   try {
     const authPath = join(scratch, 'auth.json');
     const claude = isClaudeCodeCell(o.selection);
-    if (claude ? !o.claudeHome : !o.subscriptionCredential) throw new Error(`${o.contender} has no subscription login`);
+    if (!o.tinker && (claude ? !o.claudeHome : !o.subscriptionCredential))
+      throw new Error(`${o.contender} has no subscription login`);
     if (claude) assertNoAnthropicCredential();
-    writeFileSync(authPath, JSON.stringify(claude ? {} : { 'openai-codex': o.subscriptionCredential }), {
+    writeFileSync(authPath, JSON.stringify(claude || o.tinker ? {} : { 'openai-codex': o.subscriptionCredential }), {
       mode: 0o600,
     });
     const runtime = await ModelRuntime.create({
@@ -129,6 +134,7 @@ export async function runOmsContender(o: OmsContenderRun): Promise<number> {
     });
     if (!o.args.includes('--task') || !o.args[o.args.indexOf('--task') + 1]) throw new Error('Cell runs need --task');
     registerOmsCatalog(runtime);
+    if (o.tinker) registerTinker(runtime, o.tinker);
     // The native Claude Code provider registers itself inside the OMS session, so the session resolves that model.
     const model = claude ? o.selection : runtime.getModel(o.selection.provider, o.selection.id);
     if (!model) throw new Error(`Unknown model ${o.selection.provider}/${o.selection.id}`);
@@ -139,7 +145,7 @@ export async function runOmsContender(o: OmsContenderRun): Promise<number> {
       [
         '--headless',
         ...o.args,
-        '--subscription-spend-exempt',
+        ...(o.tinker ? [] : ['--subscription-spend-exempt']),
         '--provider',
         model.provider,
         '--model',
@@ -155,7 +161,7 @@ export async function runOmsContender(o: OmsContenderRun): Promise<number> {
       ...JSON.parse(readFileSync(headlessOut, 'utf8')),
       contender: o.contender,
       runIndex: o.runIndex,
-      funding: 'subscription',
+      funding: o.tinker ? 'api' : 'subscription',
       ...stamp,
     });
     mkdirSync(dirname(o.jsonOut), { recursive: true, mode: 0o700 });

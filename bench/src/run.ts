@@ -59,6 +59,7 @@ import {
 } from './solbench-harness/workspace.ts';
 import { lostSubscriptionAuth, scrubCredentials, stageSubscriptionLogin } from './external.ts';
 import { isClaudeCodeCell, omsCellArgs, runOmsContender } from './oms-run.ts';
+import { makeTinkerSampler, TINKER_CELLS, tinkerInputLimit, tinkerModel, type TinkerSampler } from './tinker.ts';
 
 const IMAGE = 'oms-solbench-harness:1';
 const REPO = fileURLToPath(new URL('../..', import.meta.url));
@@ -101,11 +102,14 @@ const CELLS = {
   'codex-web:gpt-sol': { harness: 'codex', model: SUBSCRIPTION_MODELS.codex!['gpt-sol']! },
   'claude-code-web:opus-sub': { harness: 'claude-code', model: SUBSCRIPTION_MODELS['claude-code']!['opus-sub']! },
   'oms3-web:opus-sub': { harness: 'oms3', model: SUBSCRIPTION_MODELS.oms3!['opus-sub']! },
+  'oms3-tinker:base': { harness: 'oms3', model: tinkerModel },
+  'oms3-tinker:tuned': { harness: 'oms3', model: tinkerModel },
 } as const;
 type Cell = keyof typeof CELLS;
 
 /** Run directories are named by cell; the two OMS cells share a harness prefix, so only their model tells them apart. */
-const cellDir = (cell: string) => (cell === 'oms3-web:opus-sub' ? 'oms3-web-opus-sub' : cell.split(':')[0]!);
+const cellDir = (cell: string) =>
+  cell === 'oms3-web:opus-sub' || cell.startsWith('oms3-tinker:') ? cell.replace(':', '-') : cell.split(':')[0]!;
 
 const sha256 = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
@@ -303,7 +307,15 @@ async function runVendor(
 }
 
 /** OMS through its production headless path; its sandbox's one Surfpool port is the env (through the shim). */
-async function runOms(cell: Cell, runIndex: number, runDir: string, repo: string, envUrl: string, imageId: string) {
+async function runOms(
+  cell: Cell,
+  runIndex: number,
+  runDir: string,
+  repo: string,
+  envUrl: string,
+  imageId: string,
+  tinker?: TinkerSampler,
+) {
   const { model } = CELLS[cell];
   const wrapper = join(runDir, 'surfpool');
   writeFileSync(wrapper, `#!/bin/sh\nexec ${process.execPath} ${SHIM} ${envUrl} "$@"\n`);
@@ -348,9 +360,11 @@ async function runOms(cell: Cell, runIndex: number, runDir: string, repo: string
     selection: { provider: model.provider, id: model.id },
     modelDefinition: model,
     jsonOut,
-    ...(claude
-      ? { claudeHome: home }
-      : { subscriptionCredential: codexCredential(join(homedir(), '.codex/auth.json')) }),
+    ...(tinker
+      ? { tinker }
+      : claude
+        ? { claudeHome: home }
+        : { subscriptionCredential: codexCredential(join(homedir(), '.codex/auth.json')) }),
     args: omsCellArgs({
       cell,
       model,
@@ -360,7 +374,7 @@ async function runOms(cell: Cell, runIndex: number, runDir: string, repo: string
       surfpoolWrapper: wrapper,
       wallMinutes: RUN_WALL_MS / 60_000,
       outputTokens: benchOutputTokens(model),
-      inputTokens: benchInputTokens({ modelDefinition: model, funding: 'subscription' }),
+      inputTokens: tinker ? tinkerInputLimit : benchInputTokens({ modelDefinition: model, funding: 'subscription' }),
     }),
   }).finally(() => scrubCredentials(home));
   const record = JSON.parse(readFileSync(jsonOut, 'utf8')) as {
@@ -380,7 +394,7 @@ async function runOms(cell: Cell, runIndex: number, runDir: string, repo: string
     tokensComplete: !unknown,
     omsStatus: record.status,
     omsReason: record.reason,
-    knowledge: Boolean(process.env.OMS_KNOWLEDGE_TOKEN),
+    knowledge: !tinker && Boolean(process.env.OMS_KNOWLEDGE_TOKEN),
     tokens: {
       inputTokens: sum('inputTokens'),
       outputTokens: sum('outputTokens'),
@@ -388,6 +402,7 @@ async function runOms(cell: Cell, runIndex: number, runDir: string, repo: string
       cacheWriteTokens: sum('cacheWriteTokens'),
     },
     turns: record.dispatches.length,
+    ...(tinker ? { sampler: tinker.target } : {}),
   };
 }
 
@@ -396,7 +411,7 @@ async function runOne(
   variant: Variant,
   runIndex: number,
   runDir: string,
-  o: { maxSubmissions: number; imageId: string },
+  o: { maxSubmissions: number; imageId: string; tinker?: TinkerSampler },
 ) {
   if (existsSync(join(runDir, 'paused.json'))) renameSync(runDir, `${runDir}.paused-${Date.now()}`);
   rmSync(runDir, { recursive: true, force: true });
@@ -422,11 +437,12 @@ async function runOne(
       deadlineMs: startedAt + RUN_WALL_MS,
       record: (entry) => appendFileSync(log, JSON.stringify(entry) + '\n', { mode: 0o600 }),
     });
-    servers.push(...(await listenEnv(env, ['127.0.0.1', ONLINE_NETWORK.gateway], port)));
+    const hosts = o.tinker ? ['127.0.0.1'] : ['127.0.0.1', ONLINE_NETWORK.gateway];
+    servers.push(...(await listenEnv(env, hosts, port)));
     const stopTrace = startWorkspaceTrace(repo, join(runDir, 'trace'));
     const ran = await (
       CELLS[cell].harness === 'oms3'
-        ? runOms(cell, runIndex, runDir, repo, `http://127.0.0.1:${port}`, o.imageId)
+        ? runOms(cell, runIndex, runDir, repo, `http://127.0.0.1:${port}`, o.imageId, o.tinker)
         : runVendor(cell, runDir, repo, `http://${ONLINE_NETWORK.gateway}:${port}`)
     ).finally(stopTrace);
     if (process.env.SOLBENCH_HARNESS_EGRESS_LOG) {
@@ -471,10 +487,10 @@ async function runOne(
   }
 }
 
-function report(outRoot: string, prefix: string): string {
+function report(outRoot: string, prefix: string, cells: readonly string[]): string {
   const results: RunResult[] = [];
   for (const variant of ['basic', 'swap'])
-    for (const cell of Object.keys(CELLS)) {
+    for (const cell of cells) {
       const dir = join(outRoot, `${prefix}-solbh-${cellDir(cell)}-${variant}`);
       if (!existsSync(dir)) continue;
       for (const run of readdirSync(dir))
@@ -482,12 +498,12 @@ function report(outRoot: string, prefix: string): string {
           if (existsSync(join(dir, run, file))) results.push(JSON.parse(readFileSync(join(dir, run, file), 'utf8')));
         }
     }
-  return renderSection(results, Object.keys(CELLS));
+  return renderSection(results, cells);
 }
 
 const USAGE = `solbench-harness: the Solana Bench harness environment (docs/solana-bench.md)
 usage: node bench/src/run.ts --cell <id>... --variant basic|swap --runs <n> --out-root <dir> [--prefix main|dev] [--max-submissions 50] [--start <run index>]
-       node bench/src/run.ts report --out-root <dir> [--prefix main|dev]
+       node bench/src/run.ts report --out-root <dir> [--prefix main|dev] [--cell <id>...]
        node bench/src/run.ts egress [--log <file>]
 cells: ${Object.keys(CELLS).join(', ')}
 `;
@@ -520,10 +536,12 @@ async function main(argv: string[]): Promise<number> {
     const { values } = parseArgs({
       args: argv.slice(1),
       strict: true,
-      options: { 'out-root': { type: 'string' }, prefix: { type: 'string' } },
+      options: { 'out-root': { type: 'string' }, prefix: { type: 'string' }, cell: { type: 'string', multiple: true } },
     });
     if (!values['out-root']) throw new Error('report needs --out-root');
-    console.log(report(values['out-root'], values.prefix ?? 'main'));
+    const cells = values.cell ?? Object.keys(CELLS).filter((cell) => !cell.startsWith('oms3-tinker:'));
+    if (cells.some((cell) => !Object.hasOwn(CELLS, cell))) throw new Error('unknown report cell');
+    console.log(report(values['out-root'], values.prefix ?? 'main', cells));
     return 0;
   }
   const { values } = parseArgs({
@@ -537,25 +555,46 @@ async function main(argv: string[]): Promise<number> {
       'out-root': { type: 'string' },
       prefix: { type: 'string' },
       'max-submissions': { type: 'string' },
+      'dry-run': { type: 'boolean' },
     },
   });
   const cells = (values.cell ?? []) as Cell[];
   const variant = values.variant as Variant;
   const prefix = values.prefix ?? 'main';
   const maxSubmissions = Number(values['max-submissions'] ?? MAX_SUBMISSIONS);
-  if (!cells.length || cells.some((cell) => !(cell in CELLS)))
+  if (!cells.length || cells.some((cell) => !Object.hasOwn(CELLS, cell)))
     throw new Error(`--cell must be one of ${Object.keys(CELLS).join(', ')}`);
   if (variant !== 'basic' && variant !== 'swap') throw new Error('--variant basic|swap');
   if (!values['out-root'] || !values.runs) throw new Error('--out-root and --runs are required');
+  const runs = Number(values.runs);
+  const start = Number(values.start ?? 0);
+  if (!Number.isSafeInteger(runs) || runs < 1 || !Number.isSafeInteger(start) || start < 0 || start >= runs)
+    throw new Error('expected 0 <= --start < --runs (integers)');
   // A series name keeps each build's runs in their own directories (main, dev, ...).
   if (!/^[a-z][a-z0-9]{0,11}$/.test(prefix)) throw new Error('--prefix must be a short lowercase series name');
   // Development series (names starting with dev) tune on a short budget; every other series is scored on the full one.
   if (!prefix.startsWith('dev') ? maxSubmissions !== MAX_SUBMISSIONS : maxSubmissions > 10)
     throw new Error('scored runs use 50 submissions; dev* runs at most 10');
+  if (values['dry-run']) {
+    console.log(JSON.stringify({ cells, variant, runs, start, maxSubmissions, wallMs: RUN_WALL_MS }));
+    return 0;
+  }
+  const samplers = new Map<Cell, TinkerSampler>();
+  if (TINKER_CELLS.some((cell) => cells.includes(cell))) {
+    const key = process.env.TINKER_API_KEY;
+    const python = process.env.OMS_TINKER_PYTHON;
+    const checkpoint = process.env.OMS_TINKER_CHECKPOINT;
+    delete process.env.TINKER_API_KEY;
+    if (!key || !python) throw new Error('Tinker cells need TINKER_API_KEY and OMS_TINKER_PYTHON');
+    if (cells.includes('oms3-tinker:tuned') && !checkpoint?.startsWith('tinker://'))
+      throw new Error('Tuned cell needs OMS_TINKER_CHECKPOINT (a tinker:// sampler path)');
+    samplers.set('oms3-tinker:base', makeTinkerSampler(python, key));
+    if (checkpoint) samplers.set('oms3-tinker:tuned', makeTinkerSampler(python, key, checkpoint));
+  }
   const imageId = execFileSync('docker', ['image', 'inspect', '--format', '{{.Id}}', IMAGE], {
     encoding: 'utf8',
   }).trim();
-  for (let runIndex = Number(values.start ?? 0); runIndex < Number(values.runs); runIndex++) {
+  for (let runIndex = start; runIndex < runs; runIndex++) {
     for (const cell of cells) {
       if (existsSync(join(values['out-root']!, 'STOP'))) {
         console.log('STOP file present in --out-root: stopping');
@@ -563,7 +602,12 @@ async function main(argv: string[]): Promise<number> {
       }
       const runDir = resolve(values['out-root'], `${prefix}-solbh-${cellDir(cell)}-${variant}`, `run-${runIndex}`);
       if (existsSync(join(runDir, 'result.json'))) continue;
-      const result = await runOne(cell, variant, runIndex, runDir, { maxSubmissions, imageId });
+      const tinker = samplers.get(cell);
+      const result = await runOne(cell, variant, runIndex, runDir, {
+        maxSubmissions,
+        imageId,
+        ...(tinker ? { tinker } : {}),
+      });
       console.log(
         `${new Date().toISOString()} ${cell} ${variant} run ${runIndex}: headline ${result.score.headline} raw ${result.score.raw} ` +
           `submissions ${result.score.submissions} failed ${result.score.failed} wall ${Math.round(result.wallMs / 1000)}s reason ${result.reason}`,
