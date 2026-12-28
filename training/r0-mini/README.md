@@ -20,3 +20,15 @@ python training/r0-mini/pipeline.py redteam --data "$DATA" --out "$OUT"
 - `redteam` inventories all 48 held-out references, writes `redteam.json`, and exits 2 to mark them **unscored**, not 0% accuracy. The archive has no test prompts, fixtures, or grading criteria. A measured red-team result needs those artifacts; none are synthesized or run here.
 
 Append `--dry-run` to any stage to validate the plan without a Tinker call or Docker startup. Offline SDK/renderer tests: `python -m unittest discover -s training/r0-mini`. OMS and provider adapter tests: `npm test -w @oms/bench`.
+
+## Fireworks free Serverless Training (GLM 5.3 Flash)
+
+To train `accounts/fireworks/models/glm-5p3-flash` on the Fireworks free tier (`fireworks-ai[training]>=1.2.43`, Python 3.11+, `FIREWORKS_API_KEY`):
+
+```sh
+export FIREWORKS_TRAINING_TIER=free
+python training/r0-mini/fireworks_glm53.py convert --data "$DATA" --out "$OUT/converted" --validate-renderer
+python training/r0-mini/fireworks_glm53.py train   --data "$DATA" --out "$OUT" --training-tier free
+```
+
+`convert` moves `tool_declare` messages into top-level `tools` arrays for `glm53_flash` and writes a stratified 32-row validation subset. `train` enforces `--training-tier free`, runs LoRA SFT, executes free in-session checkpoint rollouts while the session is active (never base-model sampling), promotes the final sampler checkpoint, and deletes the training session to release the account's single free-run slot.
